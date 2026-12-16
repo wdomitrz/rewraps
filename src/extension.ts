@@ -9,7 +9,7 @@ import * as fs from 'fs'
 import * as path from 'path'
 import * as vscode from 'vscode'
 
-import {initSync, maybe_auto_wrap, rewrap} from './pkg/rewrap_wasm.js'
+import {auto_wrap_candidate, initSync, maybe_auto_wrap, rewrap} from './pkg/rewrap_wasm.js'
 
 /** What the engine hands back. */
 interface Edit {
@@ -28,28 +28,34 @@ function loadEngine (context: vscode.ExtensionContext): void {
   initSync({module: bytes})
 }
 
-/** The column to wrap at, or undefined when nothing usable is configured.
+/** The column to wrap at, resolved the way Rewrap resolves it.
  *
- * The ruler list is read per document, so a language-specific `editor.rulers`
- * wins over the global one without this code knowing that languages exist. Only
- * the first ruler is used: a column is a property of the file, and cycling
- * through several would make the same command produce different results on
- * consecutive invocations.
+ * `rewraps.wrappingColumn` wins, then the first ruler, then VS Code's
+ * `editor.wordWrapColumn`, then 80. The ruler list is read per document, so a
+ * language-specific `editor.rulers` wins over the global one without this code
+ * knowing that languages exist. Only the first ruler is used: a column is a
+ * property of the file, and cycling through several would make the same
+ * command produce different results on consecutive invocations.
  */
-function columnFor (document: vscode.TextDocument): number | undefined {
+function columnFor (document: vscode.TextDocument): number {
   const config = vscode.workspace.getConfiguration('', document)
+  const setting = config.get<number | undefined>('rewraps.wrappingColumn', undefined)
+  if (typeof setting === 'number' && Number.isInteger(setting)) return setting
   const rulers = config.get<unknown[]>('editor.rulers', [])
   for (const ruler of rulers) {
     const column = typeof ruler === 'number' ? ruler
       : (ruler as {column?: number}).column
     if (typeof column === 'number' && column > 0) return column
   }
-  return undefined
+  const wordWrapColumn = config.get<number | undefined>('editor.wordWrapColumn', undefined)
+  if (typeof wordWrapColumn === 'number' && wordWrapColumn > 0) return wordWrapColumn
+  return 80
 }
 
-function coreLines (document: vscode.TextDocument): string[] {
+/** Lines `from` (inclusive) to `to` (exclusive) of the document. */
+function coreLines (document: vscode.TextDocument, from = 0, to = document.lineCount): string[] {
   const lines: string[] = []
-  for (let i = 0; i < document.lineCount; i++) lines.push(document.lineAt(i).text)
+  for (let i = from; i < to; i++) lines.push(document.lineAt(i).text)
   return lines
 }
 
@@ -61,13 +67,17 @@ function selectionArray (selections: readonly vscode.Selection[]): number[] {
   return flat
 }
 
-/** Set while this extension's own edit is being applied.
+/** The document version this extension's own edit produces, while it is being
+ * applied.
  *
  * The edit fires `onDidChangeTextDocument`, which is the same event that drives
  * auto-wrap: without this, applying a wrap re-enters the handler and can issue a
- * second edit against a document that is mid-change.
+ * second edit against a document that is mid-change. The event is recognised by
+ * the version it lands at rather than by a flag that is up for the whole round
+ * trip, so a keystroke that arrives while the wrap is still being applied is
+ * still typed.
  */
-let applying = false
+let applyingVersion: number | undefined
 
 /** Apply an edit and put the cursor where the engine said, as one operation.
  *
@@ -94,20 +104,22 @@ async function applyAtomically (
   const edits = apply(editor.document, edit)
   if (!edits.length) return false
   const selections = edit.selections
-  applying = true
+  applyingVersion = version + 1
   try {
     const applied = await editor.edit(
       builder => edits.forEach(e => builder.replace(e.range, e.newText)),
       {undoStopBefore: !options.joinPreviousUndo, undoStopAfter: true})
     if (!applied) return false
-    if (selections) {
-      // Synchronously after the edit resolves: this is the cursor move that
-      // belongs to the same operation.
+    // Synchronously after the edit resolves: this is the cursor move that
+    // belongs to the same operation. Only while the document is still as the
+    // edit left it: if a later change has already landed, the editor has
+    // placed the cursor for that one, and ours would be stale.
+    if (selections && editor.document.version === version + 1) {
       editor.selections = [new vscode.Selection(selections[0], selections[1], selections[2], selections[3])]
     }
     return true
   } finally {
-    applying = false
+    applyingVersion = undefined
   }
 }
 
@@ -120,29 +132,27 @@ function apply (document: vscode.TextDocument, edit: Edit): vscode.TextEdit[] {
   return [vscode.TextEdit.replace(range, edit.lines.join('\n'))]
 }
 
-/** Ask for a column, remembering the answer for this language.
+/** Ask for a column, the way Rewrap's "Wrap at Column..." asks.
  *
- * Only ever reached from an explicit command. Auto-wrap never prompts: a dialog
- * opening itself while someone types would be worse than not wrapping.
+ * A blank answer means unwrap: the text is joined into paragraphs with no
+ * hard breaks. Escape cancels and nothing happens. Auto-wrap never prompts --
+ * a dialog opening itself while someone types would be worse than not
+ * wrapping.
  */
-async function askColumn (context: vscode.ExtensionContext, document: vscode.TextDocument)
-  : Promise<number | undefined>
+async function askColumn (): Promise<number | undefined>
 {
-  const key = `column:${document.languageId}`
-  const remembered = context.workspaceState.get<number>(key)
   const entered = await vscode.window.showInputBox({
-    prompt: 'Wrap at which column?',
-    value: remembered ? String(remembered) : '',
+    prompt: 'Wrap at which column? Leave blank to unwrap.',
     placeHolder: '80',
     validateInput: (value) => {
+      if (value.trim() === '') return undefined
       const parsed = Number(value)
-      return Number.isInteger(parsed) && parsed > 0 ? undefined : 'Enter a whole number above 0'
+      return Number.isInteger(parsed) && parsed > 0 ? undefined : 'Enter a whole number above 0, or nothing to unwrap'
     },
   })
   if (entered === undefined) return undefined
-  const column = Number(entered)
-  await context.workspaceState.update(key, column)
-  return column
+  if (entered.trim() === '') return 0
+  return Number(entered)
 }
 
 /** The wrap command.
@@ -158,18 +168,18 @@ function wrapCommand (context: vscode.ExtensionContext, alwaysAsk = false) {
     if (!editor) return
     loadEngine(context)
     const document = editor.document
-    const configured = alwaysAsk ? undefined : columnFor(document)
-    const column = configured ?? await askColumn(context, document)
+    const column = alwaysAsk ? await askColumn() : columnFor(document)
     if (column === undefined) {
       // Dismissed: do nothing, and say so rather than wrapping at a column the
       // user did not choose.
-      vscode.window.setStatusBarMessage('Rewraps: no column chosen, nothing wrapped', 4000)
+      vscode.window.setStatusBarMessage('Rewraps: nothing done', 4000)
       return
     }
     const version = document.version
     const edit = rewrap(
       document.languageId, document.uri.fsPath, column,
       Number(editor.options.tabSize) || 4,
+      vscode.workspace.getConfiguration('', document).get('rewraps.wholeComment', true),
       coreLines(document), selectionArray(editor.selections)) as unknown as Edit
     await applyAtomically(editor, edit, version)
   }
@@ -232,29 +242,47 @@ export function activate (context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     vscode.workspace.onDidChangeTextDocument(async (event) => {
       // Our own edit is not typing: it must not trigger another wrap.
-      if (applying) return
+      if (applyingVersion === event.document.version) return
       const editor = vscode.window.activeTextEditor
       if (!editor || editor.document !== event.document) return
       if (!autoWrap.enabled(event.document)) return
       // Only a single insertion into a single empty selection is typing.
-      // Anything else -- a paste, an undo, a multi-cursor edit -- must not
-      // trigger an automatic rewrite: it would fight the user's undo history.
+      // Anything else -- a paste, an undo, a multi-cursor edit, a snippet --
+      // must not trigger an automatic rewrite: it would fight the user's undo
+      // history. An undo or redo is marked as such by the editor.
+      if (event.reason !== undefined) return
       if (editor.selections.length !== 1 || !editor.selection.isEmpty) return
       if (event.contentChanges.length !== 1) return
       const change = event.contentChanges[0]
       if (change.rangeLength > 0) return
       loadEngine(context)
-      // No ruler means no column, and auto-wrap does nothing: a prompt cannot
-      // appear while someone is typing, and guessing a column is worse than
-      // leaving the line alone. An explicit wrap asks instead.
+      // A column of 0 (an unwrap configuration) never auto-wraps.
       const column = columnFor(event.document)
-      if (column === undefined) return
-      const version = event.document.version
-      const edit = maybe_auto_wrap(
-        event.document.languageId, event.document.uri.fsPath, column,
-        Number(editor.options.tabSize) || 4,
-        change.text, change.range.start.line, change.range.start.character,
-        coreLines(event.document)) as unknown as Edit
+      if (column <= 0) return
+      const tabSize = Number(editor.options.tabSize) || 4
+      const document = event.document
+      const at = change.range.start
+      // Nearly every keystroke is not a wrap: a letter, a space on a short
+      // line. The engine answers that from the one line concerned, so the
+      // document is copied only when there is something to compute.
+      if (at.line >= document.lineCount) return
+      if (!auto_wrap_candidate(
+        document.languageId, document.uri.fsPath, column, tabSize,
+        change.text, at.character, document.lineAt(at.line).text)) return
+      const version = document.version
+      // The block a typed line belongs to is nearly always a few lines, so a
+      // window around the cursor is tried first; the engine says when the
+      // block ran past the window's edge and the whole document is needed.
+      const window = 300
+      const from = Math.max(0, at.line - window)
+      const to = Math.min(document.lineCount, at.line + window + 1)
+      const compute = (first: number, last: number): Edit | undefined =>
+        maybe_auto_wrap(
+          document.languageId, document.uri.fsPath, column, tabSize,
+          change.text, at.line - first, at.character, coreLines(document, first, last), first) as unknown as Edit | undefined
+      const windowed = compute(from, to)
+      const edit = windowed === undefined ? compute(0, document.lineCount) : windowed
+      if (!edit) return
       // Joined to the keystroke's undo step: one undo takes back the space and
       // the wrap together, which is what the user did in one action.
       await applyAtomically(editor, edit, version, {joinPreviousUndo: true})

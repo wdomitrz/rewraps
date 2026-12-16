@@ -61,7 +61,7 @@ fn verbatim_line(text: &str) -> Chunk {
 /// A line comment must start the line apart from indentation. A delimited or
 /// string comment may appear further in, because `x = """` and `foo(/*` are
 /// real code shapes, and the marker itself is unambiguous.
-fn opener(language: &Language, line: &str) -> Option<&'static Comment> {
+pub(crate) fn opener(language: &Language, line: &str) -> Option<&'static Comment> {
     let indent = crate::markdown::leading_whitespace(line);
     let rest = &line[indent.len()..];
     let mut best: Option<&'static Comment> = None;
@@ -86,10 +86,11 @@ fn opener(language: &Language, line: &str) -> Option<&'static Comment> {
     if best.is_some() {
         return best;
     }
-    language
+    let found = language
         .comments
         .iter()
-        .find(|comment| comment.kind == Kind::String && string_opener(line, comment).is_some())
+        .find(|comment| comment.kind == Kind::String && string_opener(line, comment).is_some());
+    found
 }
 
 /// Widest visual indentation, so that tabs and spaces count alike.
@@ -133,7 +134,14 @@ fn line_run(
             Some(rest) => (true, rest),
             None => (false, after),
         };
-        let body = body.trim_end();
+        // A Markdown hard break -- two trailing spaces -- is content, not
+        // sloppiness: it keeps the line break it was written with. The trim
+        // that keeps a comment free of stray whitespace must not eat it.
+        let body = if body.ends_with("  ") {
+            body
+        } else {
+            body.trim_end()
+        };
         // The marker is emitted without its own trailing space (`rem ` in batch
         // files), and exactly one separator goes back: the marker's own space if
         // it had one, or the one that was between it and the text. A marker
@@ -227,6 +235,13 @@ fn delimited(
         let segment = &text[from.min(segment_end)..segment_end];
         let body = strip_decoration(segment, comment.decorate);
         let blank = body.trim().is_empty();
+        // A trailing hard break (two spaces) is content: it keeps the line
+        // break it was written with. Everything else is trimmed.
+        let body = if body.ends_with("  ") {
+            body
+        } else {
+            body.trim_end().to_string()
+        };
         // The line that holds only the closing marker contributes no text; a
         // body line that happens to be empty still keeps its marker.
         if !(blank && closed) {
@@ -379,17 +394,16 @@ fn string_block(
         for chunk in &mut chunks {
             if let Chunk::Para(para) = chunk {
                 if first {
-                    para.first = format!("{head} ");
+                    // The opening quotes stay glued to the first word: the
+                    // string was written as one token, and the wrap only adds
+                    // line breaks around it.
+                    para.first = head.to_string();
                     first = false;
                 }
                 para.cont = format!("{indent}{}", " ".repeat(comment.end.len()));
             }
         }
-        chunks.push(Chunk::Suffix(format!(
-            "{} {}",
-            comment.end,
-            tail.trim_end()
-        )));
+        chunks.push(Chunk::Suffix(format!("{}{}", comment.end, tail.trim_end())));
         return Some((chunks, start + 1));
     }
 
@@ -452,160 +466,6 @@ fn string_block(
     Some((chunks, i))
 }
 
-/// The comment whose marker begins this text, if any.
-pub(crate) fn opener_of(language: &Language, line: &str) -> Option<&'static Comment> {
-    let indent = crate::markdown::leading_whitespace(line);
-    marker_at(language, &line[indent.len()..])
-}
-
-/// How one line of a comment splits into marker, text and closing marker.
-///
-/// Auto-wrap wraps a single line while typing, so it needs to know which part of
-/// that line is the comment and which is the text -- the cursor offset it is
-/// given counts from the start of the line, marker included. Returning all four
-/// pieces here keeps that knowledge in one place instead of duplicating the
-/// marker rules a second time.
-pub(crate) struct LineParts {
-    /// Where the text starts in the source line.
-    pub content_start: usize,
-    /// Where the text ends -- before the closing marker, when the line had one.
-    pub content_end: usize,
-    /// What goes before the first output line.
-    pub first: String,
-    /// What goes before every later output line.
-    pub cont: String,
-    /// The closing marker, when the source line ended the comment on that line.
-    pub suffix: String,
-}
-
-/// Split the line at `at` into the parts auto-wrap needs.
-///
-/// Three shapes, because a comment being typed in is not always complete on one
-/// line:
-///
-/// * the line **begins** a comment -- `// text`, `/** text */`, or `/** text`
-///   whose body continues below;
-/// * the line is a **continuation** inside a block comment -- ` * text`, which
-///   carries no opening marker of its own and used to match nothing at all, so
-///   typing in it did nothing;
-/// * anything else, which the caller handles.
-///
-/// `None` means "not a comment line": a docstring or a line of code.
-pub(crate) fn parts_for(language: &Language, lines: &[&str], at: usize) -> Option<LineParts> {
-    let line = *lines.get(at)?;
-    let indent = crate::markdown::leading_whitespace(line);
-    let rest = &line[indent.len()..];
-
-    if let Some(comment) = marker_at(language, rest) {
-        return Some(opening_parts(line, &indent, rest, comment));
-    }
-
-    let comment = open_at(language, lines, at)?;
-    let body = &rest;
-    // A continuation line normally carries the decoration character
-    // (` * text`). When it does not, its own indentation is kept as the prefix
-    // and nothing is invented -- adding stars to a comment that has none would
-    // be a change nobody asked for.
-    let (content_start, cont) =
-        if !comment.decorate.is_empty() && body.starts_with(comment.decorate) {
-            let after = &body[comment.decorate.len()..];
-            let after = after.strip_prefix(' ').unwrap_or(after);
-            (
-                line.len() - after.len(),
-                format!("{indent}{} ", comment.decorate),
-            )
-        } else {
-            (indent.len(), format!("{indent} "))
-        };
-    let (content_end, suffix) = match line[content_start..].find(comment.end) {
-        Some(close) => (content_start + close, format!(" {}", comment.end)),
-        None => (line.len(), String::new()),
-    };
-    Some(LineParts {
-        content_start,
-        content_end,
-        first: line[..content_start].to_string(),
-        cont,
-        suffix,
-    })
-}
-
-/// The comment whose marker begins `rest`, longest marker first.
-fn marker_at(language: &Language, rest: &str) -> Option<&'static Comment> {
-    let mut best: Option<&'static Comment> = None;
-    for comment in language.comments {
-        if comment.kind == Kind::String || !rest.starts_with(comment.start) {
-            continue;
-        }
-        if let Some(next) = comment.not_followed_by.chars().next() {
-            if rest[comment.start.len()..].starts_with(next) {
-                continue;
-            }
-        }
-        if best.is_none_or(|current| comment.start.len() > current.start.len()) {
-            best = Some(comment);
-        }
-    }
-    best
-}
-
-fn decoration(indent: &str, comment: &Comment) -> String {
-    if comment.decorate.is_empty() {
-        format!("{indent} ")
-    } else {
-        format!("{indent} {} ", comment.decorate)
-    }
-}
-
-/// Parts for a line whose own marker opens the comment.
-fn opening_parts(line: &str, indent: &str, rest: &str, comment: &'static Comment) -> LineParts {
-    let after_start = &rest[comment.start.len()..];
-    let (separated, body) = match after_start.strip_prefix(' ') {
-        Some(rest) => (true, rest),
-        None => (false, after_start),
-    };
-    let marker = comment.start.trim_end();
-    // The separating space goes back only if one was there; a marker followed
-    // directly by a tab keeps the tab and gains nothing.
-    let marker_had_space = comment.start.len() != marker.len();
-    let separator = if separated || marker_had_space {
-        " "
-    } else {
-        ""
-    };
-    let first = format!("{indent}{marker}{separator}");
-    let content_start = line.len() - body.len();
-
-    match comment.kind {
-        Kind::Line => LineParts {
-            content_start,
-            content_end: line.len(),
-            first: first.clone(),
-            cont: first,
-            suffix: String::new(),
-        },
-        // A block comment that closes on this line, or opens on it and runs on.
-        // In the second case there is no closing marker to emit, and the lines
-        // below keep their own prefixes -- only this line is re-flowed.
-        _ => match body.find(comment.end) {
-            Some(close) => LineParts {
-                content_start,
-                content_end: content_start + close,
-                first,
-                cont: decoration(indent, comment),
-                suffix: format!(" {}", comment.end),
-            },
-            None => LineParts {
-                content_start,
-                content_end: line.len(),
-                first,
-                cont: decoration(indent, comment),
-                suffix: String::new(),
-            },
-        },
-    }
-}
-
 /// The block comment still open at line `at`, if the line is inside one.
 ///
 /// Found by counting markers over the lines above: the last unmatched opening
@@ -666,17 +526,23 @@ pub(crate) fn open_at(language: &Language, lines: &[&str], at: usize) -> Option<
     best.map(|(_, comment)| comment)
 }
 
-/// Where the text of a comment line begins, for counting characters past markers.
+/// Where the text of a comment line begins.
 ///
-/// Auto-wrap tracks the cursor by counting non-space characters, and a marker is
-/// not text: `#` and the space after it must not be counted, or a repeated marker
-/// on a wrapped line would shift the count and the cursor would land on the wrong
-/// word. A hanging indent (`#    text`) is spaces, so it needs no special case --
-/// it is simply not counted.
+/// Used to find the paragraph a cursor is in on marker-stripped lines: `#`
+/// and the space after it are not text. A hanging indent (`#    text`) is
+/// spaces, so it needs no special case -- it is simply not counted.
 pub(crate) fn content_offset(language: &Language, line: &str) -> usize {
     let indent = crate::markdown::leading_whitespace(line);
     let rest = &line[indent.len()..];
-    if let Some(comment) = marker_at(language, rest) {
+    for comment in language.comments {
+        if comment.kind == Kind::String || !rest.starts_with(comment.start) {
+            continue;
+        }
+        if let Some(next) = comment.not_followed_by.chars().next() {
+            if rest[comment.start.len()..].starts_with(next) {
+                continue;
+            }
+        }
         let after = &rest[comment.start.trim_end().len()..];
         let after = after.strip_prefix(' ').unwrap_or(after);
         return line.len() - after.len();
@@ -702,6 +568,7 @@ mod tests {
         Settings {
             column: 30,
             tab_width: 4,
+            ..Default::default()
         }
     }
 
@@ -800,12 +667,13 @@ mod tests {
     }
 
     #[test]
-    fn a_python_docstring_is_wrapped_but_a_single_line_string_is_not() {
+    fn a_python_docstring_is_wrapped() {
         let out = wrap(
             "python",
             "x.py",
-            &["\"\"\"alpha beta gamma delta epsilon\"\"\""],
+            &["\"\"\"alpha beta gamma delta epsilon zeta eta theta\"\"\""],
         );
-        assert_eq!(out.len(), 1, "a one-line string keeps its value: {out:?}");
+        assert!(out.len() > 1, "an overflowing docstring wraps: {out:?}");
+        assert!(out.last().unwrap().contains("\"\"\""), "{out:?}");
     }
 }

@@ -7,7 +7,7 @@ or Comment** from the command palette. The text is re-flowed to your column and
 the comment markers are put back.
 
 It also wraps Markdown files, plain text, and the inside of block comments,
-docstrings included.
+docstrings included. As you type past the column, it wraps the line for you.
 
 ## Credit where it is due
 
@@ -43,48 +43,66 @@ open *Keyboard Shortcuts*, search for `rewraps.wrap`, and bind it. In
 
 ### Where the column comes from
 
-Rewraps reads **`editor.rulers`**, which also draws the guide you aim at. The
-first ruler is the column; a language-specific list replaces the global one, so
-this is the whole configuration:
+The column is resolved the way Rewrap resolves it: **`rewraps.wrappingColumn`**
+first, then the first **`editor.rulers`** entry — which also draws the guide you
+aim at — then `editor.wordWrapColumn`, then 80. A language-specific list
+replaces the global one, so this is the whole configuration:
 
 ```json
 {
-  "editor.rulers": [88],
-  "[markdown]": { "editor.rulers": [80] },
-  "[python]":   { "editor.rulers": [72] }
+  "rewraps.wrappingColumn": 88,
+  "[python]": { "rewraps.wrappingColumn": 72 },
+  "[rust]":   { "rewraps.wrappingColumn": 0 }
 }
 ```
 
-If no ruler is set for the file, the first explicit wrap asks for a column and
-remembers the answer **for that language**. There is no guessed default: wrapping
-at a column nobody chose is how text ends up at 80 by accident.
+**A column of 0 unwraps**: paragraphs are joined and the hard wraps are taken
+out. The "Rewraps: Wrap at Column..." command does the same for one operation —
+leave the box blank and press Enter to unwrap, Escape to do nothing.
 
-Dismissing that prompt does nothing at all — no wrap, no default.
-
-Auto-wrap never asks and never guesses: with no ruler for the file it does
-nothing, and an explicit wrap asks instead.
-
-When you type a word past the column, the text moves to the next line and **the
-cursor goes with it** — it ends up after the word it pushed down, not stranded at
-the end of the line that just got shorter.
+When you type a space or press Enter past the column in a comment, that line is
+wrapped and **the cursor goes with the text** -- after the space, or on the new
+line below the words that moved down. See [Auto-wrap](#auto-wrap) for exactly
+what it does and does not touch.
 
 ### Auto-wrap
 
-Auto-wrap defaults to **on**. It fires only when you type whitespace that pushes
-the current line past the column — not on paste, undo, or a multi-cursor edit,
-because an automatic rewrite that guesses wrong fights your undo history. The
-status bar shows whether it is on for the open file; the toggle command
-overrides the setting per file.
+Auto-wrap defaults to **on**. It fires when you type a space or press Enter at
+a point past the column -- in a comment, a docstring, or prose -- and nothing
+else: not on paste, undo or redo, a multi-cursor edit, or an auto-closing pair.
+It is meant to stay out of your way, so it follows one rule above all: **only
+the line you are typing on changes.**
+
+- A break you put in on purpose, on a line above, stays exactly where you put
+  it. Typing never re-flows lines you are not looking at.
+- The lines below only move down. Code after a comment is never touched.
+- The wrap is the one the **Wrap Selection or Comment** command would give that
+  line: a block comment's stars, a hanging indent (`#    text`), a Markdown list
+  item's or blockquote's marker all continue on the new line, so typing and the
+  command agree.
+- Text that the command leaves alone is left alone while typing too: code, a
+  trailing comment after code, a fenced block, a table, a heading, an indented
+  code sample in a doc comment.
+- The space that triggered the wrap is kept, so the next word you type is
+  separated from the last one; it is dropped only after a closing `*/`, where it
+  would be trailing whitespace.
+- Enter wraps the line it left behind even when the editor starts the next line
+  with `// ` for you, and the cursor lands after that marker.
+- A line that cannot be broken (one word longer than the column) is left as
+  typed. The wrap joins the keystroke's undo step, so one undo takes back both
+  the space and the wrap.
+
+The status bar shows whether auto-wrap is on for the open file; the toggle
+command overrides the setting per file. It is cheap: a keystroke that wraps
+nothing costs a check of that one line, not a pass over the file.
 
 ## Not the same as Rewrap
+
+Where this behaves differently from Rewrap, that is a deliberate choice:
 
 - **No ruler cycling.** Rewrap moves to the next ruler when you wrap twice in a
   row. Here the first ruler is the column, always: the same command should do
   the same thing every time.
-- **A prompt instead of a silent 80** for an explicit wrap when no column is
-  configured. Auto-wrap, which cannot prompt, uses 80.
-- **A single-line Python string is never split.** Splitting `"""SELECT 1"""`
-  inserts a newline into the value; only multi-line strings are wrapped.
 - **Fewer settings.** No double-sentence spacing, no "reformat" mode, no
   format-on-save, no custom-language JSON.
 - **Nested block comments are counted**, so `(* a (* b *) c *)` and
@@ -92,7 +110,7 @@ overrides the setting per file.
 
 ## Supported languages
 
-57 languages, each with fixtures: Ada, Batch, C, C#, C++, CMake, CSS, Clojure, Common Lisp, D, Dockerfile, Elixir, Elm, F#, Go, GraphQL, Groovy, HTML, Haskell, INI, JSON, Java, Julia, Kotlin, LaTeX, Less, Lua, MATLAB, Makefile, Markdown, OCaml, Objective-C, PHP, Perl, PlainText, PowerShell, Prolog, Protobuf, PureScript, Python, R, Ruby, Rust, SCSS, SQL, Scala, Scheme, Shell, Svelte, Swift, TOML, TypeScript, Verilog, Vue, XAML, XML, YAML.
+62 languages, each with fixtures: Ada, Batch, C, C#, C++, CMake, CSS, Clojure, Common Lisp, D, Dart, Dockerfile, Elixir, Elm, F#, Go, GraphQL, Groovy, HTML, Haskell, INI, JSON, Java, Julia, Kotlin, LaTeX, Lean, Less, Lua, MATLAB, Makefile, Markdown, OCaml, Objective-C, Octave, PHP, Perl, PlainText, PowerShell, Prolog, Protobuf, PureScript, Python, R, Ruby, Rust, reStructuredText, SCSS, SQL, Scala, Scheme, Shell, Svelte, Swift, Tcl, TOML, TypeScript, Verilog, Vue, XAML, XML, YAML.
 
 `cargo xtask coverage` prints the table with its fixture count, and the data
 lives in [`languages/`](languages) — one JSON file per language.
